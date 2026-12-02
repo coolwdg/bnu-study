@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BNU学习空间自动刷课（1倍速稳定版）
 // @namespace    bnu-study
-// @version      5.0
+// @version      5.1
 // @match        https://spoc.bnu.edu.cn/*
 // @grant        none
 // @run-at       document-idle
@@ -12,6 +12,12 @@
     'use strict';
 
     const SPEED = 1;
+    const NEXT_DELAY_MS = 15000;
+
+    let activeVideo = null;
+    let videoListeners;
+    let hasStarted = false;
+    let pendingNext;
 
     function log(...args) {
         console.log('[自动刷课]', ...args);
@@ -34,19 +40,12 @@
 
     }
 
-    function autoPlay(video) {
+    function autoPlay() {
+        const video = activeVideo;
+        if (!video || hasStarted || !video.paused || video.ended ||
+            video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return;
 
-        if (!video) return;
-
-        if (
-            video.paused &&
-            !video.ended &&
-            video.readyState === 4
-        ) {
-
-            video.play().catch(() => {});
-
-        }
+        video.play().catch(() => {});
     }
 
     function getCurrentItem() {
@@ -104,46 +103,74 @@
         log('所有视频已完成');
     }
 
-    function bindVideo(video) {
+    function cancelNext() {
+        if (!pendingNext) return;
+        clearTimeout(pendingNext.timer);
+        pendingNext = undefined;
+    }
 
+    function finishNext() {
+        const queued = pendingNext;
+        if (!queued) return;
+
+        cancelNext();
+        if (queued.video !== activeVideo || !queued.video.isConnected ||
+            !queued.video.ended || queued.video.currentSrc !== queued.source ||
+            location.href !== queued.url) return;
+
+        nextVideo();
+    }
+
+    function queueNext(video) {
+        if (pendingNext) return;
+
+        log('视频结束');
+        pendingNext = {
+            video,
+            url: location.href,
+            source: video.currentSrc,
+            deadline: performance.now() + NEXT_DELAY_MS,
+            timer: setTimeout(finishNext, NEXT_DELAY_MS),
+        };
+    }
+
+    function syncPlayer() {
+        const video = getVideo();
+        if (video === activeVideo) return;
+
+        videoListeners?.abort();
+        cancelNext();
+        activeVideo = video;
         if (!video) return;
 
-        if (video.dataset.autobound) return;
-
-        video.dataset.autobound = '1';
-
         log('绑定视频成功');
+        videoListeners = new AbortController();
+        const options = { signal: videoListeners.signal };
+        hasStarted = !video.paused || video.ended;
+
+        video.addEventListener('loadstart', () => {
+            cancelNext();
+            hasStarted = false;
+            setSpeed(video);
+        }, options);
+
+        video.addEventListener('canplay', autoPlay, options);
+        video.addEventListener('playing', () => {
+            cancelNext();
+            hasStarted = true;
+        }, options);
+        video.addEventListener('ended', () => queueNext(video), options);
 
         setSpeed(video);
+        autoPlay();
+    }
 
-        video.addEventListener(
-            'loadedmetadata',
-            () => {
-
-                setTimeout(() => {
-
-                    video.play().catch(() => {});
-
-                }, 3000);
-
-            }
-        );
-
-        video.addEventListener(
-            'ended',
-            () => {
-
-                log('视频结束');
-
-                // 给服务器足够时间记录完成度
-                setTimeout(() => {
-
-                    nextVideo();
-
-                }, 15000);
-
-            }
-        );
+    function onPageStateChange() {
+        syncPlayer();
+        if (pendingNext && performance.now() >= pendingNext.deadline) {
+            finishNext();
+        }
+        autoPlay();
     }
 
     function createPanel() {
@@ -180,54 +207,14 @@
         document.body.appendChild(div);
     }
 
-    let lastUrl = location.href;
-
-    setInterval(() => {
-
-        const video = getVideo();
-
-        if (!video) return;
-
-        bindVideo(video);
-
-        setSpeed(video);
-
-    }, 5000);
-
-    setInterval(() => {
-
-        const video = getVideo();
-
-        if (!video) return;
-
-        autoPlay(video);
-
-    }, 10000);
-
-    setInterval(() => {
-
-        if (location.href !== lastUrl) {
-
-            lastUrl = location.href;
-
-            log('页面切换');
-
-            setTimeout(() => {
-
-                const video = getVideo();
-
-                if (!video) return;
-
-                bindVideo(video);
-
-                setSpeed(video);
-
-            }, 5000);
-        }
-
-    }, 2000);
-
     createPanel();
+    syncPlayer();
+
+    const observer = new MutationObserver(syncPlayer);
+    observer.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener('visibilitychange', onPageStateChange);
+    document.addEventListener('resume', onPageStateChange);
+    window.addEventListener('pageshow', onPageStateChange);
 
     log('启动成功');
 
